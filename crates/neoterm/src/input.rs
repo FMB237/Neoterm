@@ -52,6 +52,8 @@ pub enum InputAction {
     PaletteToggle,
     /// Toggle performance HUD overlay (Ctrl+Shift+Alt+F).
     TogglePerformanceHud,
+    /// Show right-click context menu at cursor position.
+    ContextMenu,
     /// Copymode navigation (only active in copymode).
     CopymodeUp,
     CopymodeDown,
@@ -317,6 +319,15 @@ pub fn chrome_action(key: &Key, mods: ModifiersState) -> Option<InputAction> {
             _ => {}
         }
     }
+
+    // Shift+F10 opens context menu
+    if shift {
+        match key {
+            Key::Named(NamedKey::F10) => return Some(InputAction::ContextMenu),
+            _ => {}
+        }
+    }
+
     None
 }
 

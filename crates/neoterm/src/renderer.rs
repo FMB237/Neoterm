@@ -145,6 +145,8 @@ pub struct Renderer {
     search_buffer: Buffer,
     /// Command palette buffer (query + filtered commands), drawn as centered overlay.
     palette_buffer: Buffer,
+    /// Context menu buffer, drawn at cursor position.
+    context_menu_buffer: Buffer,
     /// HUD overlay stats (frame time, FPS, dirty pane count), drawn in corner.
     hud_buffer: Buffer,
     /// Text buffers + shaped-row caches per pane id (rebuilt on row-count
@@ -267,11 +269,13 @@ impl Renderer {
         let toast_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let search_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let mut palette_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
+        let mut context_menu_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         let hud_buffer = Buffer::new(&mut font_system, Metrics::new(font_size, line_height));
         tab_buffer.set_size(Some(2000.0), Some(40.0));
         // The palette breaks its own lines, so it must never wrap: a fixed
         // buffer width would re-wrap labels on narrow panels or large fonts.
         palette_buffer.set_size(None, None);
+        context_menu_buffer.set_size(None, None);
 
         // Solid-rect pipeline for selection backgrounds.
         let sel_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -334,6 +338,7 @@ impl Renderer {
             toast_buffer,
             search_buffer,
             palette_buffer,
+            context_menu_buffer,
             hud_buffer,
             pane_buffers: HashMap::new(),
             pane_rows: HashMap::new(),
@@ -450,6 +455,7 @@ impl Renderer {
         self.toast_buffer.set_metrics(m);
         self.search_buffer.set_metrics(m);
         self.palette_buffer.set_metrics(m);
+        self.context_menu_buffer.set_metrics(m);
         self.hud_buffer.set_metrics(m);
         self.last_tab_text.clear();
         self.pane_rows.clear();
@@ -637,6 +643,8 @@ impl Renderer {
         // (query, match_count, current_match_1based, active option markers)
         search: Option<(&str, usize, usize, &str)>,
         mut palette: Option<&mut crate::palette::PaletteState>,
+        // Context menu: (x, y, items, selected_index)
+        context_menu: Option<&crate::ContextMenuState>,
         hud: Option<&crate::HudStats>,
     ) {
         let scale = self.window.scale_factor() as f32;
@@ -1391,6 +1399,79 @@ impl Renderer {
             palette_rect = Some((x0 + layout.pad, y0 + layout.pad, x1 - layout.pad, y1 - layout.pad));
         }
 
+        // Context menu panel: small popup at cursor position.
+        let mut context_menu_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(menu) = context_menu {
+            if !menu.items.is_empty() {
+                let cell = self.advance() * scale;
+                let line_h = self.font_size * 1.3 * scale;
+                let pad = 8.0 * scale;
+                let item_h = line_h + 4.0 * scale;
+                
+                let menu_w = cell * 24.0; // wide enough for longest label
+                let menu_h = item_h * menu.items.len() as f32 + pad * 2.0;
+                
+                let cx = menu.pos.0 as f32;
+                let cy = menu.pos.1 as f32;
+                
+                // Keep menu on screen
+                let x0 = cx.min(w as f32 - menu_w - pad);
+                let y0 = cy.min(h as f32 - menu_h - pad);
+                let x1 = x0 + menu_w;
+                let y1 = y0 + menu_h;
+
+                // Panel background
+                let panel_bg = crate::config::NeotermConfig::srgb8_to_linear(24);
+                push_quad(
+                    &mut bg_verts,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    w as f32,
+                    h as f32,
+                    [panel_bg, panel_bg, panel_bg * 1.06, 0.95],
+                );
+                // Border
+                let hair = scale.max(1.0);
+                let border = crate::config::NeotermConfig::srgb8_to_linear(90);
+                for (rx0, ry0, rx1, ry1) in [
+                    (x0, y0, x1, y0 + hair),
+                    (x0, y1 - hair, x1, y1),
+                    (x0, y0, x0 + hair, y1),
+                    (x1 - hair, y0, x1, y1),
+                ] {
+                    push_quad(
+                        &mut bg_verts,
+                        rx0,
+                        ry0,
+                        rx1,
+                        ry1,
+                        w as f32,
+                        h as f32,
+                        [border, border, border, 1.0],
+                    );
+                }
+
+                // Highlight behind the selected row
+                let rel = menu.selected;
+                let item_y = y0 + pad + rel as f32 * item_h;
+                let hl_color = crate::config::NeotermConfig::srgb8_to_linear(60);
+                push_quad(
+                    &mut bg_verts,
+                    x0 + pad,
+                    item_y,
+                    x1 - pad,
+                    item_y + item_h,
+                    w as f32,
+                    h as f32,
+                    [hl_color, hl_color, hl_color, 0.8],
+                );
+
+                context_menu_rect = Some((x0 + pad, y0 + pad, x1 - pad, y1 - pad));
+            }
+        }
+
         // Upload capped at the preallocated vertex buffer.
         bg_verts.truncate(MAX_BG_RECTS * SEL_VERTS_PER_RECT);
         let bg_count = bg_verts.len() as u32;
@@ -1701,6 +1782,46 @@ impl Renderer {
                 default_color: self.tab_active_fg,
                 custom_glyphs: &[],
             });
+        }
+
+        // Context menu text: drawn on top of its panel background.
+        if let Some((cx0, cy0, cx1, cy1)) = context_menu_rect {
+            if let Some(menu) = context_menu {
+                // Shape the menu items
+                let base = Attrs::new().family(family).color(self.tab_active_fg);
+                let sel_attrs = Attrs::new()
+                    .family(family)
+                    .color(Color::rgb(255, 255, 255))
+                    .weight(Weight::BOLD);
+                let mut text = String::new();
+                let mut spans: Vec<(&str, Attrs)> = Vec::with_capacity(menu.items.len());
+                let last = menu.items.len().saturating_sub(1);
+                for (i, (label, _)) in menu.items.iter().enumerate() {
+                    text.push_str(label);
+                    if i < last {
+                        text.push('\n');
+                    }
+                    let attrs = if i == menu.selected { sel_attrs.clone() } else { base.clone() };
+                    spans.push((label.as_str(), attrs));
+                }
+                self.context_menu_buffer.set_rich_text(spans, &base, Shaping::Advanced, None);
+                self.context_menu_buffer.shape_until_scroll(&mut self.font_system, false);
+
+                areas.push(TextArea {
+                    buffer: &self.context_menu_buffer,
+                    left: cx0,
+                    top: cy0,
+                    scale,
+                    bounds: TextBounds {
+                        left: cx0 as i32,
+                        top: cy0 as i32,
+                        right: cx1 as i32,
+                        bottom: cy1 as i32,
+                    },
+                    default_color: self.tab_active_fg,
+                    custom_glyphs: &[],
+                });
+            }
         }
 
         // The toast label rides over the body.

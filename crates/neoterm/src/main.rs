@@ -39,7 +39,7 @@ use winit::platform::macos::WindowAttributesExtMacOS;
 
 use config::NeotermConfig;
 use input::InputAction;
-use renderer::{PaneDraw, Renderer, ScrollState};
+use renderer::{PaneDraw, Renderer, ScrollState, TAB_LEFT};
 use tab::Tab;
 use search::{SearchMatch, SearchState};
 use session::{build_session_state, restore_session_state, session_file_path, SessionState};
@@ -157,6 +157,8 @@ struct WindowState {
     copymode: Option<CopymodeState>,
     broadcast: bool,
     palette: Option<PaletteState>,
+    /// Right-click context menu.
+    context_menu: Option<ContextMenuState>,
     // Mouse state
     cursor_pos: Option<PhysicalPosition<f64>>,
     selecting: bool,
@@ -232,6 +234,31 @@ struct CopymodeState {
     line_mode: bool,
     /// Scroll offset from top of history (0 = viewport bottom).
     scroll_offset: usize,
+}
+
+/// Right-click context menu state.
+struct ContextMenuState {
+    /// Screen position (physical pixels) where the menu opened.
+    pos: (f64, f64),
+    /// Which pane and cell the menu belongs to.
+    pane: PaneId,
+    cell: (usize, usize),
+    /// Menu items: (label, action id). The action id maps to handlers.
+    items: Vec<(String, ContextMenuAction)>,
+    /// Currently highlighted item index.
+    selected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextMenuAction {
+    Copy,
+    Paste,
+    OpenUrl,
+    SearchSelection,
+    ClearSelection,
+    SplitV,
+    SplitH,
+    ClosePane,
 }
 
 /// Performance HUD state (D6).
@@ -578,6 +605,14 @@ impl App {
         let Some(pos) = ws.cursor_pos else {
             return;
         };
+
+        // Close context menu if clicking outside it
+        if ws.context_menu.is_some() {
+            self.context_menu_close(ws);
+            // Don't process the click further if we just closed the menu
+            return;
+        }
+
         ws.left_held = true;
         
         // Tab bar first: `+` opens, close mark closes, elsewhere switches.
@@ -831,6 +866,102 @@ impl App {
         }
     }
     
+    /// Right-click: open context menu.
+    fn on_right_press(&mut self, ws: &mut WindowState) {
+        let Some(pos) = ws.cursor_pos else {
+            return;
+        };
+
+        // Close any existing context menu
+        ws.context_menu = None;
+
+        // Check if we're in the tab bar area
+        let scale = ws.window.scale_factor() as f32;
+        let strip = Self::strip_on(&self.cfg.tab_bar, ws);
+        let g = ws.renderer.body_geometry(scale, strip);
+        
+        if (pos.y as f32) < g.3 && strip {
+            // Tab bar context menu
+            let titles = self.tab_titles(ws);
+            let adv = g.0 / scale.max(f32::EPSILON);
+            let regions = mouse::tab_regions(&titles, adv, TAB_LEFT * scale, scale);
+            if let Some(_idx) = mouse::tab_hit(&regions, pos.x as f32) {
+                // Only show close option on tab bar
+                ws.context_menu = Some(ContextMenuState {
+                    pos: (pos.x, pos.y),
+                    pane: 0u64, // dummy
+                    cell: (0, 0),
+                    items: vec![
+                        ("Close Tab".to_string(), ContextMenuAction::ClosePane),
+                    ],
+                    selected: 0,
+                });
+                ws.force_draw = true;
+                ws.window.request_redraw();
+                return;
+            }
+        }
+
+        // Body: find the pane and cell under cursor
+        let Some((pid, col, vrow, _side)) = self.pane_cell_at(ws, pos.x, pos.y) else {
+            return;
+        };
+
+        // Focus the pane on right-click
+        if let Some(tab) = ws.tabs.active_mut() {
+            if tab.active_id() != pid {
+                tab.focus_id(pid);
+            }
+        }
+
+        // Build context menu items based on state
+        let mut items = Vec::new();
+        
+        let has_selection = {
+            let tabs = &ws.tabs;
+            let tab = tabs.active();
+            tab.and_then(|t| t.pane(pid))
+                .map(|p| p.has_selection())
+                .unwrap_or(false)
+        };
+
+        let clipboard_has_text = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        // Selection-dependent items
+        if has_selection {
+            items.push(("Copy".to_string(), ContextMenuAction::Copy));
+            items.push(("Search for Selection".to_string(), ContextMenuAction::SearchSelection));
+            items.push(("Clear Selection".to_string(), ContextMenuAction::ClearSelection));
+        }
+
+        // Always available
+        if clipboard_has_text {
+            items.push(("Paste".to_string(), ContextMenuAction::Paste));
+        }
+
+        // Pane management
+        items.push(("Split Vertically".to_string(), ContextMenuAction::SplitV));
+        items.push(("Split Horizontally".to_string(), ContextMenuAction::SplitH));
+        
+        let pane_count = ws.tabs.active().map(|t| t.pane_count()).unwrap_or(1);
+        if pane_count > 1 {
+            items.push(("Close Pane".to_string(), ContextMenuAction::ClosePane));
+        }
+
+        ws.context_menu = Some(ContextMenuState {
+            pos: (pos.x, pos.y),
+            pane: pid,
+            cell: (col, vrow),
+            items,
+            selected: 0,
+        });
+        ws.force_draw = true;
+        ws.window.request_redraw();
+    }
+
     #[cfg(target_os = "linux")]
     fn on_middle_press(&mut self, ws: &mut WindowState) {
         let Some(pos) = ws.cursor_pos else {
@@ -1315,6 +1446,7 @@ impl App {
             strip,
             search_bar,
             ws.palette.as_mut(),
+            ws.context_menu.as_ref(),
             hud,
         );
         ws.last_titles = titles;
@@ -1437,6 +1569,95 @@ impl App {
             ws.force_draw = true;
             ws.window.request_redraw();
         }
+    }
+
+    /// Close the context menu if open.
+    fn context_menu_close(&mut self, ws: &mut WindowState) {
+        if ws.context_menu.is_some() {
+            ws.context_menu = None;
+            ws.force_draw = true;
+            ws.window.request_redraw();
+        }
+    }
+
+    /// Execute a context menu action and close the menu.
+    fn context_menu_act(&mut self, ws: &mut WindowState, action: ContextMenuAction) {
+        let Some(menu) = ws.context_menu.take() else {
+            return;
+        };
+        let pid = menu.pane;
+
+        match action {
+            ContextMenuAction::Copy => {
+                if let Some(tab) = ws.tabs.active_mut() {
+                    tab.copy_text(); // copies selection or viewport
+                }
+            }
+            ContextMenuAction::Paste => {
+                let text = match self.clipboard() {
+                    Some(cb) => match cb.get_text() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            log::error!("paste failed: {e}");
+                            return;
+                        }
+                    },
+                    None => return,
+                };
+                let body = text.replace("\r\n", "\r").replace('\n', "\r");
+                let use_bracketed = ws.tabs.active().map(|t| t.bracketed_paste()).unwrap_or(false);
+                if let Some(tab) = ws.tabs.active_mut() {
+                    if let Some(pane) = tab.pane_mut(pid) {
+                        if use_bracketed {
+                            pane.write(b"\x1b[200~");
+                            pane.write(body.as_bytes());
+                            pane.write(b"\x1b[201~");
+                        } else {
+                            pane.write(body.as_bytes());
+                        }
+                    }
+                }
+            }
+            ContextMenuAction::SearchSelection => {
+                if let Some(tab) = ws.tabs.active_mut() {
+                    if let Some(text) = tab.copy_text() {
+                        ws.search = Some(SearchState::new(text));
+                        self.rescan_search(ws);
+                    }
+                }
+            }
+            ContextMenuAction::ClearSelection => {
+                if let Some(tab) = ws.tabs.active_mut() {
+                    if let Some(pane) = tab.pane_mut(pid) {
+                        pane.clear_selection();
+                    }
+                }
+            }
+            ContextMenuAction::SplitV => {
+                match ws.tabs.split_active_tab(SplitDir::V, &self.cfg) {
+                    Ok(false) => log::info!("split refused: pane too small"),
+                    Err(e) => log::error!("split failed: {e:#}"),
+                    _ => {}
+                }
+            }
+            ContextMenuAction::SplitH => {
+                match ws.tabs.split_active_tab(SplitDir::H, &self.cfg) {
+                    Ok(false) => log::info!("split refused: pane too small"),
+                    Err(e) => log::error!("split failed: {e:#}"),
+                    _ => {}
+                }
+            }
+            ContextMenuAction::ClosePane => {
+                if let Some(tab) = ws.tabs.active_mut() {
+                    tab.close_pane(pid);
+                }
+            }
+            ContextMenuAction::OpenUrl => {
+                // TODO: extract URL from selection or cell
+            }
+        }
+        ws.force_draw = true;
+        ws.window.request_redraw();
     }
     
     /// Advance to the next match and scroll the focused pane to it.
@@ -2215,6 +2436,7 @@ impl App {
             copymode: None,
             broadcast: false,
             palette: None,
+            context_menu: None,
             cursor_pos: None,
             selecting: false,
             left_held: false,
@@ -2285,6 +2507,7 @@ impl App {
             copymode: None,
             broadcast: false,
             palette: None,
+            context_menu: None,
             cursor_pos: None,
             selecting: false,
             left_held: false,
@@ -2526,6 +2749,43 @@ impl App {
             InputAction::SearchNext => self.search_next(ws),
             InputAction::SearchPrev => self.search_prev(ws),
             InputAction::SearchCancel => self.search_cancel(ws),
+            // Context menu navigation (only when menu is open)
+            InputAction::CopymodeUp => {
+                if let Some(menu) = ws.context_menu.as_mut() {
+                    if menu.selected > 0 {
+                        menu.selected -= 1;
+                        ws.window.request_redraw();
+                    }
+                } else {
+                    self.copymode_up(ws);
+                }
+            }
+            InputAction::CopymodeDown => {
+                if let Some(menu) = ws.context_menu.as_mut() {
+                    if menu.selected + 1 < menu.items.len() {
+                        menu.selected += 1;
+                        ws.window.request_redraw();
+                    }
+                } else {
+                    self.copymode_down(ws);
+                }
+            }
+            InputAction::CopymodeSelect => {
+                if let Some(menu) = ws.context_menu.as_mut() {
+                    if let Some((_, action)) = menu.items.get(menu.selected).cloned() {
+                        self.context_menu_act(ws, action);
+                    }
+                } else {
+                    self.copymode_select(ws);
+                }
+            }
+            InputAction::CopymodeExit => {
+                if ws.context_menu.is_some() {
+                    self.context_menu_close(ws);
+                } else {
+                    self.copymode_exit(ws);
+                }
+            }
             InputAction::CopymodeToggle => self.toggle_copymode(ws),
             InputAction::CopymodeUp => self.copymode_up(ws),
             InputAction::CopymodeDown => self.copymode_down(ws),
@@ -2539,6 +2799,19 @@ impl App {
             InputAction::CopymodeSelectLine => self.copymode_select_line(ws),
             InputAction::CopymodeCopy => self.copymode_copy(ws),
             InputAction::CopymodeExit => self.copymode_exit(ws),
+            InputAction::ContextMenu => {
+                // Open context menu at current cursor position
+                if let Some(pos) = ws.cursor_pos {
+                    // Simulate a right-click at the cursor position
+                    let scale = ws.window.scale_factor() as f32;
+                    let strip = Self::strip_on(&self.cfg.tab_bar, ws);
+                    let g = ws.renderer.body_geometry(scale, strip);
+                    // Use a point slightly below the cursor if in body, or on tab bar
+                    let y = pos.y.max((g.3 + 1.0) as f64);
+                    ws.cursor_pos = Some(winit::dpi::PhysicalPosition::new(pos.x, y));
+                    self.on_right_press(ws);
+                }
+            }
             InputAction::PaletteToggle => self.toggle_palette(ws),
             InputAction::TogglePerformanceHud => {
                 ws.hud_visible = !ws.hud_visible;
@@ -2613,6 +2886,7 @@ impl ApplicationHandler for App {
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => self.on_left_press(&mut window_state),
                     (MouseButton::Left, ElementState::Released) => self.on_left_release(&mut window_state),
+                    (MouseButton::Right, ElementState::Pressed) => self.on_right_press(&mut window_state),
                     #[cfg(target_os = "linux")]
                     (MouseButton::Middle, ElementState::Pressed) => self.on_middle_press(&mut window_state),
                     #[cfg(target_os = "linux")]

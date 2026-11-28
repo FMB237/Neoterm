@@ -925,6 +925,10 @@ impl Tab {
         self.panes.get(&id)
     }
 
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
     /// Get all panes.
     pub fn panes(&self) -> &HashMap<PaneId, Pane> {
         &self.panes

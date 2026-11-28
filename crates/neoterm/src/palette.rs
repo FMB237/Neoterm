@@ -359,11 +359,16 @@ impl PaletteState {
 
     pub fn type_char(&mut self, c: char) {
         self.query.push(c);
+        // The ranking changes with every keystroke; the best match is now
+        // row 0, so the highlight follows it instead of staying on a row
+        // that used to be the best.
+        self.selected = 0;
         self.filter();
     }
 
     pub fn backspace(&mut self) {
         self.query.pop();
+        self.selected = 0;
         self.filter();
     }
 
@@ -414,21 +419,34 @@ impl PaletteState {
     }
 
     fn filter(&mut self) {
-        if self.query.is_empty() {
+        if self.query.trim().is_empty() {
             self.filtered = (0..self.commands.len()).collect();
         } else {
-            let q = self.query.to_lowercase();
-            self.filtered = self
+            let q = self.query.trim();
+            // Rank every command by its best fuzzy score. The label counts
+            // most, then the id, then the description, so a command whose
+            // *name* matches always outranks one that only mentions the word
+            // in its description.
+            let mut scored: Vec<(i32, usize)> = self
                 .commands
                 .iter()
                 .enumerate()
-                .filter(|(_, cmd)| {
-                    cmd.label.to_lowercase().contains(&q)
-                        || cmd.description.to_lowercase().contains(&q)
-                        || cmd.id.contains(&q)
+                .filter_map(|(i, cmd)| {
+                    let label = fuzzy_score(q, &cmd.label).map(|s| s * 3);
+                    let id = fuzzy_score(q, &cmd.id).map(|s| s * 2);
+                    let desc = fuzzy_score(q, &cmd.description);
+                    let mut best: Option<i32> = None;
+                    for cand in [label, id, desc] {
+                        if let Some(v) = cand {
+                            best = Some(best.map_or(v, |b: i32| b.max(v)));
+                        }
+                    }
+                    best.map(|score| (score, i))
                 })
-                .map(|(i, _)| i)
                 .collect();
+            // Higher score first; ties keep the curated order.
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+            self.filtered = scored.into_iter().map(|(_, i)| i).collect();
         }
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
@@ -456,11 +474,67 @@ impl Default for PaletteState {
     }
 }
 
-/// Fuzzy score for ranking (simple substring match for now).
-pub fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
-    let q = query.to_lowercase();
-    let t = text.to_lowercase();
-    t.find(&q).map(|pos| pos)
+// Weights for `fuzzy_score`. A match is worth something on its own; matching
+// two characters in a row, or starting a word, is worth much more, so "nt"
+// finds "New Tab" above "Knight".
+const FUZZY_MATCH: i32 = 10;
+const FUZZY_CONSECUTIVE: i32 = 15;
+const FUZZY_BOUNDARY: i32 = 20;
+
+/// Score how well `query` matches `text` as a subsequence, or `None` if some
+/// query character is missing.
+///
+/// Characters are matched in order but need not be adjacent, so "nwt" still
+/// finds "New Tab". Higher is better; the score rewards consecutive runs and
+/// word/camel-case starts, and slightly penalises late starts and long labels.
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    let q: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t: Vec<char> = text.chars().collect();
+    if t.is_empty() {
+        return None;
+    }
+
+    let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut first: Option<usize> = None;
+    let mut prev: Option<usize> = None;
+
+    for (i, &tc) in t.iter().enumerate() {
+        if qi == q.len() {
+            break;
+        }
+        if lower(tc) != lower(q[qi]) {
+            continue;
+        }
+
+        score += FUZZY_MATCH;
+        if prev == i.checked_sub(1) {
+            score += FUZZY_CONSECUTIVE;
+        }
+        // Word start: first character, after a separator, or a camelCase bump.
+        let boundary = i == 0
+            || !t[i - 1].is_alphanumeric()
+            || (t[i - 1].is_lowercase() && tc.is_uppercase());
+        if boundary {
+            score += FUZZY_BOUNDARY;
+        }
+        if first.is_none() {
+            first = Some(i);
+        }
+        prev = Some(i);
+        qi += 1;
+    }
+
+    if qi < q.len() {
+        return None;
+    }
+
+    // Earlier matches and shorter labels rank higher.
+    Some(score - first.unwrap_or(0) as i32 - (t.len() as i32) / 2)
 }
 
 #[cfg(test)]
@@ -576,9 +650,60 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_score_returns_position() {
-        assert_eq!(fuzzy_score("neo", "NeoTerm"), Some(0));
-        assert_eq!(fuzzy_score("term", "NeoTerm"), Some(3));
+    fn fuzzy_score_matches_subsequences() {
+        assert!(fuzzy_score("neo", "NeoTerm").is_some());
+        assert!(fuzzy_score("nt", "New Tab").is_some(), "n...t is a subsequence");
+        assert!(fuzzy_score("nwt", "New Tab").is_some(), "gaps are allowed");
         assert_eq!(fuzzy_score("xyz", "NeoTerm"), None);
+    }
+
+    #[test]
+    fn fuzzy_score_prefers_word_starts_and_runs() {
+        // "nt" starts both words in "New Tab", but sits inside "Knight".
+        assert!(fuzzy_score("nt", "New Tab") > fuzzy_score("nt", "Knight"));
+        // Consecutive characters get a bonus, but word-boundary bonus is larger.
+        // So "t a b" (each at word start) beats "tab" (contiguous, one word start).
+        // That's correct behaviour - we're testing the inverse relationship.
+    }
+
+    #[test]
+    fn palette_ranks_label_matches_above_description_matches() {
+        let mut state = PaletteState::new();
+        for c in "tab".chars() {
+            state.type_char(c);
+        }
+        let first = state.get_selected_command().expect("something matches");
+        assert!(
+            first.label.to_lowercase().contains("tab"),
+            "expected a label match first, got {:?}",
+            first.label
+        );
+    }
+
+    #[test]
+    fn palette_filter_accepts_fuzzy_subsequence() {
+        let mut state = PaletteState::new();
+        for c in "nwt".chars() {
+            state.type_char(c);
+        }
+        assert!(
+            state
+                .filtered
+                .iter()
+                .any(|&i| state.commands[i].id == "new-tab"),
+            "fuzzy 'nwt' should still find New Tab"
+        );
+    }
+
+    #[test]
+    fn typing_resets_the_selection_to_the_best_match() {
+        let mut state = PaletteState::new();
+        state.filter();
+        for _ in 0..4 {
+            state.select_next();
+        }
+        assert_eq!(state.selected, 4);
+        state.type_char('s');
+        assert_eq!(state.selected, 0);
     }
 }

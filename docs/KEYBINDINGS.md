@@ -88,3 +88,17 @@ highlighting garbage.
 |------|--------|
 | `Ctrl+Shift+Alt+F` | Toggle performance HUD overlay (frame time, FPS, dirty panes) |
 
+## Context Menu
+
+| Keys | Action |
+|------|--------|
+| Right-click / `Shift+F10` | Open context menu at cursor position |
+| `↑` / `↓` | Navigate menu items |
+| `Enter` | Execute selected action |
+| `Esc` | Close menu |
+
+The context menu adapts to what's under the cursor:
+- **Tab bar**: Close Tab
+- **Terminal body with selection**: Copy, Search for Selection, Clear Selection
+- **Terminal body (always)**: Paste (if clipboard has text), Split Vertically, Split Horizontally, Close Pane (if >1 pane)
+

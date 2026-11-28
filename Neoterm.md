@@ -60,8 +60,9 @@ dependencies beyond the GPU stack. Currently at **v0.3.0**, installed via
   corner); **scrollback search** (`Ctrl+Shift+F` over history and viewport
   with live highlighting, plus `Alt+R` / `Alt+W` / `Alt+C` for regex,
   whole-word and case-sensitive matching); **OSC 8 hyperlinks** (link text underlined,
-  `Ctrl+click` opens it); and **cursor styles** (block / underline / beam /
-  hollow block, honoring `DECSCUSR`).
+  `Ctrl+click` opens it); **cursor styles** (block / underline / beam /
+  hollow block, honoring `DECSCUSR`); and **right-click context menu** (adaptive:
+  copy/search/clear selection, paste, split panes, close pane/tab).
 - **Ship** — versioned binary, `assets/neoterm.desktop` (validated),
   hand-made SVG icon, `install.sh` / `uninstall.sh` (user `~/.local` by
   default, `--system` for `/usr/local`, `PREFIX`/`DESTDIR` honored).

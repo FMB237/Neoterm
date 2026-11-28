@@ -39,6 +39,9 @@ alacritty_terminal 0.26 · portable-pty 0.9 · arboard 3
 - **Links** — OSC 8 hyperlinks render underlined and open on `Ctrl+click`.
 - **Cursor** — block, underline, beam and hollow block, honoring `DECSCUSR`,
   drawn so the character underneath stays readable.
+- **Context Menu** — right-click or `Shift+F10` opens an adaptive menu:
+  copy/search/clear selection, paste (if clipboard has text), split panes
+  vertically/horizontally, close pane or tab.
 - **Everyday** — `--working-directory` to pick where the shell starts, a
   visual bell, and a terminal that only redraws when something changed.
 
@@ -99,6 +102,7 @@ neoterm -e htop                  # run a command instead of the shell
 | `Alt+R` / `Alt+W` / `Alt+C` | In the search pill: regex / whole word / case-sensitive |
 | `Ctrl+Shift+P` | Command palette (`Up`/`Down` move, `Enter` runs, `Esc` closes) |
 | `Ctrl+click` | Open a hyperlink |
+| Right-click / `Shift+F10` | Context menu (copy, search, split, close, etc.) |
 | `PageUp/PageDown` (`Shift` forces local) | Scrollback |
 | Double / triple click | Word / line select |
 | Middle-click | Paste PRIMARY · close tab on the strip · SGR button-1 in mouse apps |
