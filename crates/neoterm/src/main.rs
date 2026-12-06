@@ -8,6 +8,7 @@ mod palette;
 mod renderer;
 mod search;
 mod session;
+mod state;
 mod shell_integration;
 mod tab;
 mod tabs;
@@ -50,6 +51,7 @@ use session::{build_session_state, restore_session_state, session_file_path, Ses
 use palette::{PaletteAction, PaletteState};
 use tab::{CellRect, PaneId, SplitDir};
 use tabs::Tabs;
+use state::{ContextMenuAction, ContextMenuState, CopymodeState, RenameState, SplitDrag, WindowState};
 
 /// Apply transparency and blur settings to window attributes.
 fn apply_window_effects(attrs: winit::window::WindowAttributes, cfg: &NeotermConfig) -> winit::window::WindowAttributes {
@@ -82,129 +84,6 @@ fn apply_window_effects(attrs: winit::window::WindowAttributes, cfg: &NeotermCon
     attrs
 }
 
-/// Per-window state for multiple window support.
-struct WindowState {
-    window: Arc<Window>,
-    renderer: Renderer,
-    tabs: Tabs,
-    // Per-window UI state
-    last_titles: Vec<String>,
-    last_active: usize,
-    blink_timer: Instant,
-    blink_on: bool,
-    last_blink_state: bool,
-    force_draw: bool,
-    last_strip: bool,
-    bell_flash_until: Option<Instant>,
-    toast: Option<(String, Instant)>,
-    rename: Option<RenameState>,
-    search: Option<SearchState>,
-    copymode: Option<CopymodeState>,
-    broadcast: bool,
-    palette: Option<PaletteState>,
-    /// Right-click context menu.
-    context_menu: Option<ContextMenuState>,
-    // Mouse state
-    cursor_pos: Option<PhysicalPosition<f64>>,
-    selecting: bool,
-    left_held: bool,
-    press_app_mouse: bool,
-    anchor: Option<(PaneId, i32, usize)>,
-    click_count: u32,
-    last_click_at: Instant,
-    scroll_drag: Option<f32>,
-    press_app_middle: bool,
-    press_pane: Option<PaneId>,
-    press_local: Option<(usize, usize)>,
-    split_drag: Option<SplitDrag>,
-    tab_drag: Option<usize>,
-    pane_drag: Option<(usize, PaneId)>,
-    split_cursor: Option<CursorIcon>,
-    // Performance HUD state (D6)
-    hud_visible: bool,
-    hud_stats: Option<HudStats>,
-    last_frame_time: Option<Instant>,
-}
-
-struct App {
-    windows: HashMap<WindowId, WindowState>,
-    cfg: NeotermConfig,
-    /// Directory every shell starts in (from `--working-directory`, else
-    /// `$HOME`). Launch-time only: a config reload never moves the shell.
-    cwd: PathBuf,
-    /// Session-only font zoom override; `None` follows `cfg.font_size`.
-    /// Config reloads keep an active zoom instead of snapping back.
-    font_override: Option<f32>,
-    mods: Modifiers,
-    config_rx: Option<std::sync::mpsc::Receiver<()>>,
-    _watcher: Option<notify::RecommendedWatcher>,
-    proxy: EventLoopProxy<()>,
-    /// Long-lived clipboard handle. On X11 the clipboard content is hosted
-    /// by our process, so this is kept alive for the whole session instead
-    /// of opening/closing per operation.
-    clipboard: Option<Clipboard>,
-    /// Whether a session was loaded and should be saved on exit.
-    session_loaded: bool,
-    /// Loaded session state to restore in `resumed`.
-    pending_session: Option<SessionState>,
-}
-
-/// Divider drag state. The parent rect never changes under ratio changes,
-/// so drag math needs no re-layout.
-struct SplitDrag {
-    tab: usize,
-    path: Vec<bool>,
-    dir: SplitDir,
-    parent: CellRect,
-}
-
-/// Live tab rename: which tab is being edited and the text so far.
-struct RenameState {
-    tab: usize,
-    text: String,
-    /// The prefilled title is still untouched: the first keystroke
-    /// replaces it (like selected text in a rename field).
-    fresh: bool,
-}
-
-/// Vi-style copy mode state.
-struct CopymodeState {
-    /// Origin pane and cursor position when entering copymode.
-    pane: PaneId,
-    /// Cursor position within the grid (row from top of viewport, col).
-    cursor: (usize, usize),
-    /// Selection anchor (row, col) if selecting, else None.
-    anchor: Option<(usize, usize)>,
-    /// Whether we're in line selection mode (V).
-    line_mode: bool,
-    /// Scroll offset from top of history (0 = viewport bottom).
-    scroll_offset: usize,
-}
-
-/// Right-click context menu state.
-struct ContextMenuState {
-    /// Screen position (physical pixels) where the menu opened.
-    pos: (f64, f64),
-    /// Which pane and cell the menu belongs to.
-    pane: PaneId,
-    cell: (usize, usize),
-    /// Menu items: (label, action id). The action id maps to handlers.
-    items: Vec<(String, ContextMenuAction)>,
-    /// Currently highlighted item index.
-    selected: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContextMenuAction {
-    Copy,
-    Paste,
-    OpenUrl,
-    SearchSelection,
-    ClearSelection,
-    SplitV,
-    SplitH,
-    ClosePane,
-}
 
 
 impl App {
