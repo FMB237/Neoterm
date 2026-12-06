@@ -51,7 +51,7 @@ use session::{build_session_state, restore_session_state, session_file_path, Ses
 use palette::{PaletteAction, PaletteState};
 use tab::{CellRect, PaneId, SplitDir};
 use tabs::Tabs;
-use state::{ContextMenuAction, ContextMenuState, CopymodeState, RenameState, SplitDrag, WindowState};
+use state::{App, ContextMenuAction, ContextMenuState, CopymodeState, RenameState, SplitDrag, WindowState};
 
 /// Apply transparency and blur settings to window attributes.
 fn apply_window_effects(attrs: winit::window::WindowAttributes, cfg: &NeotermConfig) -> winit::window::WindowAttributes {
