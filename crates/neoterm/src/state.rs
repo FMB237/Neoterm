@@ -1,15 +1,23 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use arboard::Clipboard;
 use std::time::Instant;
 
 use winit::dpi::PhysicalPosition;
-use winit::window::{CursorIcon, Window};
+use winit::event::Modifiers;
+use winit::event_loop::EventLoopProxy;
+use winit::window::{CursorIcon, Window, WindowId};
 
+use crate::config::NeotermConfig;
 use crate::hud::HudStats;
 use crate::palette::PaletteState;
 use crate::renderer::Renderer;
 use crate::search::SearchState;
 use crate::tab::{CellRect, PaneId, SplitDir};
 use crate::tabs::Tabs;
+use crate::session::SessionState;
 
 /// Per-window state for multiple window support.
 pub(super) struct WindowState {
@@ -55,7 +63,7 @@ pub(super) struct WindowState {
     pub(super) last_frame_time: Option<Instant>,
 }
 
-struct App {
+pub(super) struct App {
     pub(super) windows: HashMap<WindowId, WindowState>,
     pub(super) cfg: NeotermConfig,
     /// Directory every shell starts in (from `--working-directory`, else
