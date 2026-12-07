@@ -1,11 +1,15 @@
 mod config;
+mod cli;
 mod graphics;
+mod hud;
 mod input;
 mod mouse;
 mod palette;
 mod renderer;
 mod search;
 mod session;
+mod state;
+mod window;
 mod shell_integration;
 mod tab;
 mod tabs;
@@ -19,11 +23,11 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
@@ -32,13 +36,11 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 // Platform-specific window attributes for transparency/blur
-#[cfg(target_os = "windows")]
-use winit::platform::windows::WindowAttributesExtWindows;
-#[cfg(target_os = "macos")]
-use winit::platform::macos::WindowAttributesExtMacOS;
 
 use config::NeotermConfig;
+use cli::{handle_session_cmd, handle_theme_cmd, resolve_cwd, Args, CliCmd};
 use input::InputAction;
+use hud::HudStats;
 use renderer::{PaneDraw, Renderer, ScrollState, TAB_LEFT};
 use tab::Tab;
 use search::{SearchMatch, SearchState};
@@ -46,261 +48,7 @@ use session::{build_session_state, restore_session_state, session_file_path, Ses
 use palette::{PaletteAction, PaletteState};
 use tab::{CellRect, PaneId, SplitDir};
 use tabs::Tabs;
-
-/// Apply transparency and blur settings to window attributes.
-fn apply_window_effects(attrs: winit::window::WindowAttributes, cfg: &NeotermConfig) -> winit::window::WindowAttributes {
-    let mut attrs = attrs;
-    
-    // Apply transparency (0.0 = opaque, >0 = transparent)
-    if cfg.transparency > 0.0 {
-        attrs = attrs.with_transparent(true);
-    }
-    
-    // Apply blur effect based on platform and config
-    if cfg.blur != "none" {
-        #[cfg(target_os = "windows")]
-        {
-            if cfg.blur == "acrylic" || cfg.blur == "auto" {
-                // Windows 11 acrylic blur
-                attrs = attrs.with_blur(true);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if cfg.blur == "acrylic" || cfg.blur == "auto" {
-                // macOS vibrancy/blur
-                attrs = attrs.with_titlebar_transparent(true);
-                // Note: Full window vibrancy requires additional NSView setup
-            }
-        }
-    }
-    
-    attrs
-}
-
-#[derive(Parser, Debug)]
-#[command(name = "neoterm", version, about = "NeoTerm v0.4 - GPU terminal")]
-struct Args {
-    /// Command / shell to run (overrides config)
-    #[arg(short = 'e', long)]
-    command: Option<String>,
-
-    /// Directory to start the shell in (default: $HOME)
-    #[arg(short = 'w', long, value_name = "DIR")]
-    working_directory: Option<PathBuf>,
-
-    #[command(subcommand)]
-    cmd: Option<CliCmd>,
-}
-
-#[derive(Subcommand, Debug)]
-enum SessionCmd {
-    /// Save current session to a file
-    Save {
-        /// Session name (default: auto)
-        name: Option<String>,
-    },
-    /// Load a saved session
-    Load {
-        /// Session name to load
-        name: String,
-    },
-    /// List saved sessions
-    List,
-    /// Delete a saved session
-    Delete {
-        /// Session name to delete
-        name: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-enum ThemeCmd {
-    /// List available built-in theme presets
-    List,
-    /// Set the theme preset
-    Set {
-        /// Preset name (tokyo-night, catppuccin-mocha, dracula, gruvbox-dark, or custom)
-        preset: String,
-    },
-    /// Show current theme configuration
-    Show,
-}
-
-#[derive(Subcommand, Debug)]
-enum CliCmd {
-    /// Session management
-    #[command(subcommand)]
-    Session(SessionCmd),
-    /// Theme management
-    #[command(subcommand)]
-    Theme(ThemeCmd),
-}
-
-/// Per-window state for multiple window support.
-struct WindowState {
-    window: Arc<Window>,
-    renderer: Renderer,
-    tabs: Tabs,
-    // Per-window UI state
-    last_titles: Vec<String>,
-    last_active: usize,
-    blink_timer: Instant,
-    blink_on: bool,
-    last_blink_state: bool,
-    force_draw: bool,
-    last_strip: bool,
-    bell_flash_until: Option<Instant>,
-    toast: Option<(String, Instant)>,
-    rename: Option<RenameState>,
-    search: Option<SearchState>,
-    copymode: Option<CopymodeState>,
-    broadcast: bool,
-    palette: Option<PaletteState>,
-    /// Right-click context menu.
-    context_menu: Option<ContextMenuState>,
-    // Mouse state
-    cursor_pos: Option<PhysicalPosition<f64>>,
-    selecting: bool,
-    left_held: bool,
-    press_app_mouse: bool,
-    anchor: Option<(PaneId, i32, usize)>,
-    click_count: u32,
-    last_click_at: Instant,
-    scroll_drag: Option<f32>,
-    press_app_middle: bool,
-    press_pane: Option<PaneId>,
-    press_local: Option<(usize, usize)>,
-    split_drag: Option<SplitDrag>,
-    tab_drag: Option<usize>,
-    pane_drag: Option<(usize, PaneId)>,
-    split_cursor: Option<CursorIcon>,
-    // Performance HUD state (D6)
-    hud_visible: bool,
-    hud_stats: Option<HudStats>,
-    last_frame_time: Option<Instant>,
-}
-
-struct App {
-    windows: HashMap<WindowId, WindowState>,
-    cfg: NeotermConfig,
-    /// Directory every shell starts in (from `--working-directory`, else
-    /// `$HOME`). Launch-time only: a config reload never moves the shell.
-    cwd: PathBuf,
-    /// Session-only font zoom override; `None` follows `cfg.font_size`.
-    /// Config reloads keep an active zoom instead of snapping back.
-    font_override: Option<f32>,
-    mods: Modifiers,
-    config_rx: Option<std::sync::mpsc::Receiver<()>>,
-    _watcher: Option<notify::RecommendedWatcher>,
-    proxy: EventLoopProxy<()>,
-    /// Long-lived clipboard handle. On X11 the clipboard content is hosted
-    /// by our process, so this is kept alive for the whole session instead
-    /// of opening/closing per operation.
-    clipboard: Option<Clipboard>,
-    /// Whether a session was loaded and should be saved on exit.
-    session_loaded: bool,
-    /// Loaded session state to restore in `resumed`.
-    pending_session: Option<SessionState>,
-}
-
-/// Divider drag state. The parent rect never changes under ratio changes,
-/// so drag math needs no re-layout.
-struct SplitDrag {
-    tab: usize,
-    path: Vec<bool>,
-    dir: SplitDir,
-    parent: CellRect,
-}
-
-/// Live tab rename: which tab is being edited and the text so far.
-struct RenameState {
-    tab: usize,
-    text: String,
-    /// The prefilled title is still untouched: the first keystroke
-    /// replaces it (like selected text in a rename field).
-    fresh: bool,
-}
-
-/// Vi-style copy mode state.
-struct CopymodeState {
-    /// Origin pane and cursor position when entering copymode.
-    pane: PaneId,
-    /// Cursor position within the grid (row from top of viewport, col).
-    cursor: (usize, usize),
-    /// Selection anchor (row, col) if selecting, else None.
-    anchor: Option<(usize, usize)>,
-    /// Whether we're in line selection mode (V).
-    line_mode: bool,
-    /// Scroll offset from top of history (0 = viewport bottom).
-    scroll_offset: usize,
-}
-
-/// Right-click context menu state.
-struct ContextMenuState {
-    /// Screen position (physical pixels) where the menu opened.
-    pos: (f64, f64),
-    /// Which pane and cell the menu belongs to.
-    pane: PaneId,
-    cell: (usize, usize),
-    /// Menu items: (label, action id). The action id maps to handlers.
-    items: Vec<(String, ContextMenuAction)>,
-    /// Currently highlighted item index.
-    selected: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ContextMenuAction {
-    Copy,
-    Paste,
-    OpenUrl,
-    SearchSelection,
-    ClearSelection,
-    SplitV,
-    SplitH,
-    ClosePane,
-}
-
-/// Performance HUD state (D6).
-pub struct HudStats {
-    pub frame_count: u32,
-    pub last_update: Instant,
-    pub avg_frame_ms: f32,
-    pub dirty_pane_count: usize,
-    pub atlas_usage_pct: f32,
-}
-
-impl HudStats {
-    fn new() -> Self {
-        Self {
-            frame_count: 0,
-            last_update: Instant::now(),
-            avg_frame_ms: 0.0,
-            dirty_pane_count: 0,
-            atlas_usage_pct: 0.0,
-        }
-    }
-
-    fn update(&mut self, frame_delta: Duration, dirty_count: usize, atlas_usage_pct: f32) {
-        self.frame_count += 1;
-        self.dirty_pane_count = dirty_count;
-        self.atlas_usage_pct = atlas_usage_pct;
-        // Simple running average of frame time.
-        self.avg_frame_ms = self.avg_frame_ms * 0.9 + frame_delta.as_secs_f32() * 1000.0 * 0.1;
-    }
-
-    pub fn frame_time_ms(&self) -> f32 {
-        self.avg_frame_ms
-    }
-
-    pub fn fps(&self) -> f32 {
-        if self.avg_frame_ms > 0.0 {
-            1000.0 / self.avg_frame_ms
-        } else {
-            0.0
-        }
-    }
-}
+use state::{App, ContextMenuAction, ContextMenuState, CopymodeState, RenameState, SplitDrag, WindowState};
 
 impl App {
     fn new(cfg: NeotermConfig, proxy: EventLoopProxy<()>, cwd: PathBuf) -> Self {
@@ -1456,99 +1204,98 @@ impl App {
     }
     
     // ---- Clipboard ----
-    
     fn do_copy(&mut self, ws: &mut WindowState) {
-        let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
-            Some(s) => s,
-            None => return,
-        };
-        let chars = text.chars().count();
-        match self.clipboard() {
-            Some(cb) => {
-                if let Err(e) = cb.set_text(text) {
-                    log::error!("copy failed: {e}");
-                    return;
+            let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
+                Some(s) => s,
+                None => return,
+            };
+            let chars = text.chars().count();
+            match self.clipboard() {
+                Some(cb) => {
+                    if let Err(e) = cb.set_text(text) {
+                        log::error!("copy failed: {e}");
+                        return;
+                    }
+                    self.set_toast(ws, format!("copied \u{00b7} {chars} chars"));
                 }
-                self.set_toast(ws, format!("copied \u{00b7} {chars} chars"));
-            }
-            None => log::error!("copy failed: no clipboard"),
-        }
-    }
-    
-    fn do_paste(&mut self, ws: &mut WindowState) {
-        let text = match self.clipboard() {
-            Some(cb) => match cb.get_text() {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("paste failed: {e}");
-                    return;
-                }
-            },
-            None => return,
-        };
-        let chars = text.chars().count();
-        self.write_paste(ws, text);
-        self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
-    }
-    
-    #[cfg(target_os = "linux")]
-    /// X11 middle-click: paste the PRIMARY selection buffer.
-    fn do_paste_primary(&mut self, ws: &mut WindowState) {
-        let text = match self.clipboard() {
-            Some(cb) => match cb.get().clipboard(LinuxClipboardKind::Primary).text() {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("primary paste failed: {e}");
-                    return;
-                }
-            },
-            None => return,
-        };
-        let chars = text.chars().count();
-        self.write_paste(ws, text);
-        self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
-    }
-    
-    #[cfg(target_os = "linux")]
-    /// X11 select-to-copy: mirror the active selection into PRIMARY.
-    fn copy_primary(&mut self, ws: &mut WindowState) {
-        let has_sel = ws
-            .tabs
-            .active()
-            .map(|t| t.has_selection())
-            .unwrap_or(false);
-        if !has_sel {
-            return;
-        }
-        let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
-            Some(s) => s,
-            None => return,
-        };
-        if let Some(cb) = self.clipboard() {
-            if let Err(e) = cb.set().clipboard(LinuxClipboardKind::Primary).text(text) {
-                log::error!("primary copy failed: {e}");
+                None => log::error!("copy failed: no clipboard"),
             }
         }
-    }
-    
-    /// Shared paste core: normalize newlines, honor bracketed paste.
-    fn write_paste(&mut self, ws: &mut WindowState, text: String) {
-        if text.is_empty() {
-            return;
+        
+        fn do_paste(&mut self, ws: &mut WindowState) {
+            let text = match self.clipboard() {
+                Some(cb) => match cb.get_text() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("paste failed: {e}");
+                        return;
+                    }
+                },
+                None => return,
+            };
+            let chars = text.chars().count();
+            self.write_paste(ws, text);
+            self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
         }
-        let Some(tab) = ws.tabs.active() else {
-            return;
-        };
-        let body = text.replace("\r\n", "\r").replace('\n', "\r");
-        if tab.bracketed_paste() {
-            tab.write(b"\x1b[200~");
-            tab.write(body.as_bytes());
-            tab.write(b"\x1b[201~");
-        } else {
-            tab.write(body.as_bytes());
+        
+        #[cfg(target_os = "linux")]
+        /// X11 middle-click: paste the PRIMARY selection buffer.
+        fn do_paste_primary(&mut self, ws: &mut WindowState) {
+            let text = match self.clipboard() {
+                Some(cb) => match cb.get().clipboard(LinuxClipboardKind::Primary).text() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::error!("primary paste failed: {e}");
+                        return;
+                    }
+                },
+                None => return,
+            };
+            let chars = text.chars().count();
+            self.write_paste(ws, text);
+            self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
         }
-    }
-    
+        
+        #[cfg(target_os = "linux")]
+        /// X11 select-to-copy: mirror the active selection into PRIMARY.
+        fn copy_primary(&mut self, ws: &mut WindowState) {
+            let has_sel = ws
+                .tabs
+                .active()
+                .map(|t| t.has_selection())
+                .unwrap_or(false);
+            if !has_sel {
+                return;
+            }
+            let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
+                Some(s) => s,
+                None => return,
+            };
+            if let Some(cb) = self.clipboard() {
+                if let Err(e) = cb.set().clipboard(LinuxClipboardKind::Primary).text(text) {
+                    log::error!("primary copy failed: {e}");
+                }
+            }
+        }
+        
+        /// Shared paste core: normalize newlines, honor bracketed paste.
+        fn write_paste(&mut self, ws: &mut WindowState, text: String) {
+            if text.is_empty() {
+                return;
+            }
+            let Some(tab) = ws.tabs.active() else {
+                return;
+            };
+            let body = text.replace("\r\n", "\r").replace('\n', "\r");
+            if tab.bracketed_paste() {
+                tab.write(b"\x1b[200~");
+                tab.write(body.as_bytes());
+                tab.write(b"\x1b[201~");
+            } else {
+                tab.write(body.as_bytes());
+            }
+        }
+
     // ---- Search ----
     
     /// Open/close the search overlay.
@@ -2400,7 +2147,7 @@ impl App {
 
     /// Create a new window with its own renderer and tabs.
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<Arc<Window>> {
-        let attrs = apply_window_effects(
+        let attrs = window::apply_window_effects(
             Window::default_attributes()
                 .with_title("NeoTerm 0.3")
                 .with_inner_size(Renderer::window_logical_size()),
@@ -2470,7 +2217,7 @@ impl App {
 
     /// Create a new window with the same config and working directory as an existing window.
     fn create_window_with_config(&mut self, event_loop: &ActiveEventLoop) -> Option<Arc<Window>> {
-        let attrs = apply_window_effects(
+        let attrs = window::apply_window_effects(
             Window::default_attributes()
                 .with_title("NeoTerm 0.3")
                 .with_inner_size(Renderer::window_logical_size()),
@@ -2922,14 +2669,12 @@ impl ApplicationHandler for App {
         
         let now = Instant::now();
         let mut earliest_deadline = now + Duration::from_millis(500); // blink deadline
-        let mut any_window_active = false;
+        let mut empty_window_ids = Vec::new();
         
         // Collect window IDs first to avoid borrow checker issues
         let window_ids: Vec<WindowId> = self.windows.keys().copied().collect();
         
         for id in window_ids {
-            any_window_active = true;
-            
             // Get mutable access to this window
             let Some(ws) = self.windows.get_mut(&id) else { continue };
             
@@ -2958,9 +2703,9 @@ impl ApplicationHandler for App {
                 ws.window.request_redraw();
             }
             if empty {
-                // This window has no tabs - close it
-                // Note: we can't remove from self.windows here because we're iterating
-                // We'll handle this in window_event on CloseRequested instead
+                // Defer removal until after the iteration to avoid invalidating
+                // the window map while processing per-window timers and redraws.
+                empty_window_ids.push(id);
             }
             
             // Toast: expire it and repaint the strip without it.
@@ -3019,11 +2764,18 @@ impl ApplicationHandler for App {
             }
         }
         
-        if !any_window_active {
+        // Remove windows whose final terminal tab has exited. Dropping the
+        // WindowState also releases its renderer and native window resources.
+        for id in empty_window_ids {
+            self.windows.remove(&id);
+        }
+
+        // The application exits when no windows remain.
+        if self.windows.is_empty() {
             event_loop.exit();
             return;
         }
-        
+
         event_loop.set_control_flow(ControlFlow::WaitUntil(earliest_deadline));
     }
 }
@@ -3081,164 +2833,3 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Handle session management CLI commands.
-fn handle_session_cmd(cmd: &SessionCmd) -> Result<()> {
-    use crate::session::*;
-
-    match cmd {
-        SessionCmd::Save { name } => {
-            ensure_sessions_dir()?;
-            // We can't build session state without running the app,
-            // so we save a placeholder. The actual session is saved on exit.
-            // This command mainly creates the sessions directory.
-            let session_name = name.as_deref().unwrap_or("default");
-            let path = named_session_path(session_name);
-            // Write empty session as placeholder (real save happens on exit)
-            let empty = SessionState::new();
-            empty.save(&path)?;
-            println!("Session directory ready at {:?}", sessions_dir());
-            println!("Session will be saved on exit as '{}'", session_name);
-        }
-        SessionCmd::Load { name } => {
-            let path = named_session_path(name);
-            if !path.exists() {
-                anyhow::bail!("Session '{}' not found at {:?}", name, path);
-            }
-            // Copy to default session file for auto-restore on next launch
-            let default = session_file_path();
-            if let Some(parent) = default.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::copy(&path, &default)?;
-            println!("Session '{}' loaded. Will restore on next launch.", name);
-        }
-        SessionCmd::List => {
-            let sessions = list_sessions()?;
-            if sessions.is_empty() {
-                println!("No saved sessions.");
-            } else {
-                println!("Saved sessions:");
-                for s in sessions {
-                    println!("  {}", s);
-                }
-            }
-        }
-        SessionCmd::Delete { name } => {
-            delete_session(name)?;
-            println!("Session '{}' deleted.", name);
-        }
-    }
-    Ok(())
-}
-
-/// Handle theme CLI commands.
-fn handle_theme_cmd(cmd: &ThemeCmd) -> Result<()> {
-    use crate::config::Theme;
-
-    match cmd {
-        ThemeCmd::List => {
-            println!("Built-in theme presets:");
-            println!("  tokyo-night      (default)");
-            println!("  catppuccin-mocha");
-            println!("  dracula");
-            println!("  gruvbox-dark");
-            println!("\nOr use 'custom' to use the custom colors from your config file.");
-        }
-        ThemeCmd::Set { preset } => {
-            let mut cfg = NeotermConfig::load();
-            if preset == "custom" {
-                cfg.theme.preset = None;
-                println!("Theme set to custom (using config file colors).");
-            } else if Theme::preset(preset).is_some() {
-                cfg.theme.preset = Some(preset.clone());
-                println!("Theme preset set to '{}'.", preset);
-            } else {
-                anyhow::bail!("Unknown theme preset '{}'. Run 'neoterm theme list' for available presets.", preset);
-            }
-            cfg.save()?;
-            println!("Config saved. Restart neoterm to apply.");
-        }
-        ThemeCmd::Show => {
-            let cfg = NeotermConfig::load();
-            if let Some(p) = &cfg.theme.preset {
-                println!("Theme preset: {}", p);
-            } else {
-                println!("Theme preset: custom");
-            }
-            println!("  background:      {}", cfg.theme.background);
-            println!("  foreground:      {}", cfg.theme.foreground);
-            println!("  cursor:          {}", cfg.theme.cursor);
-            println!("  selection:       {}", cfg.theme.selection);
-            println!("  tab_active_bg:   {}", cfg.theme.tab_active_bg);
-            println!("  tab_active_fg:   {}", cfg.theme.tab_active_fg);
-            println!("  tab_accent:      {}", cfg.theme.tab_accent);
-            println!("  tab_bar_border:  {}", cfg.theme.tab_bar_border);
-            println!("  tab_bar_bg:      {}", cfg.theme.tab_bar_bg.as_deref().unwrap_or("auto (follows body)"));
-            println!("  tab_inactive_fg: {}", cfg.theme.tab_inactive_fg);
-            println!("  tab_close_fg:    {}", cfg.theme.tab_close_fg);
-            println!("  tab_index_fg:    {}", cfg.theme.tab_index_fg);
-            println!("  scrollbar_track: {}", cfg.theme.scrollbar_track);
-            println!("  scrollbar_thumb: {}", cfg.theme.scrollbar_thumb);
-            println!("  palette:");
-            for (i, c) in cfg.theme.palette.iter().enumerate() {
-                print!("    [{}] {}", i, c);
-                if i % 4 == 3 {
-                    println!();
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolve the directory shells start in: `--working-directory` when given
-/// (must exist and be a directory), otherwise the user's home.
-fn resolve_cwd(dir: Option<PathBuf>) -> Result<PathBuf> {
-    let Some(dir) = dir else {
-        return Ok(dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
-    };
-    let path = dir
-        .canonicalize()
-        .with_context(|| format!("--working-directory: {}", dir.display()))?;
-    if !path.is_dir() {
-        anyhow::bail!("--working-directory is not a directory: {}", path.display());
-    }
-    Ok(path)
-}
-
-/// Performance HUD tests (D6).
-#[cfg(test)]
-mod hud_tests {
-    use super::*;
-
-    #[test]
-    fn hud_stats_new_defaults() {
-        let stats = HudStats::new();
-        assert_eq!(stats.frame_count, 0);
-        assert_eq!(stats.dirty_pane_count, 0);
-        assert_eq!(stats.atlas_usage_pct, 0.0);
-        assert_eq!(stats.avg_frame_ms, 0.0);
-    }
-
-    #[test]
-    fn hud_stats_update_frames() {
-        let mut stats = HudStats::new();
-        stats.update(Duration::from_millis(16), 0, 0.0);
-        assert_eq!(stats.frame_count, 1);
-        assert!(stats.avg_frame_ms > 0.0);
-        assert!(stats.fps() > 0.0);
-    }
-
-    #[test]
-    fn hud_stats_dirty_pane_count() {
-        let mut stats = HudStats::new();
-        stats.update(Duration::from_millis(10), 3, 0.0);
-        assert_eq!(stats.dirty_pane_count, 3);
-    }
-
-    #[test]
-    fn hud_stats_fps_zero_when_no_frames() {
-        let stats = HudStats::new();
-        assert_eq!(stats.fps(), 0.0);
-    }
-}
