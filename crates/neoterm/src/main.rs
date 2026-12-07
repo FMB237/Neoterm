@@ -2706,14 +2706,12 @@ impl ApplicationHandler for App {
         
         let now = Instant::now();
         let mut earliest_deadline = now + Duration::from_millis(500); // blink deadline
-        let mut any_window_active = false;
+        let mut empty_window_ids = Vec::new();
         
         // Collect window IDs first to avoid borrow checker issues
         let window_ids: Vec<WindowId> = self.windows.keys().copied().collect();
         
         for id in window_ids {
-            any_window_active = true;
-            
             // Get mutable access to this window
             let Some(ws) = self.windows.get_mut(&id) else { continue };
             
@@ -2742,9 +2740,9 @@ impl ApplicationHandler for App {
                 ws.window.request_redraw();
             }
             if empty {
-                // This window has no tabs - close it
-                // Note: we can't remove from self.windows here because we're iterating
-                // We'll handle this in window_event on CloseRequested instead
+                // Defer removal until after the iteration to avoid invalidating
+                // the window map while processing per-window timers and redraws.
+                empty_window_ids.push(id);
             }
             
             // Toast: expire it and repaint the strip without it.
@@ -2803,11 +2801,18 @@ impl ApplicationHandler for App {
             }
         }
         
-        if !any_window_active {
+        // Remove windows whose final terminal tab has exited. Dropping the
+        // WindowState also releases its renderer and native window resources.
+        for id in empty_window_ids {
+            self.windows.remove(&id);
+        }
+
+        // The application exits when no windows remain.
+        if self.windows.is_empty() {
             event_loop.exit();
             return;
         }
-        
+
         event_loop.set_control_flow(ControlFlow::WaitUntil(earliest_deadline));
     }
 }
