@@ -69,7 +69,7 @@ impl App {
 
     /// Lazily opened clipboard; failures (headless, no X11/Wayland
     /// connection) are logged once and never fatal.
-    pub(super) fn clipboard(&mut self) -> Option<&mut Clipboard> {
+    fn clipboard(&mut self) -> Option<&mut Clipboard> {
         if self.clipboard.is_none() {
             match Clipboard::new() {
                 Ok(cb) => self.clipboard = Some(cb),
@@ -181,7 +181,7 @@ impl App {
     // ========================================================================
     
     /// Show a short confirmation in the tab strip (copy / paste).
-    pub(super) fn set_toast(&mut self, ws: &mut WindowState, text: String) {
+    fn set_toast(&mut self, ws: &mut WindowState, text: String) {
         ws.toast = Some((text, Instant::now() + Duration::from_millis(1400)));
         ws.force_draw = true;
         ws.window.request_redraw();
