@@ -1222,7 +1222,7 @@ impl App {
             }
         }
         
-        pub(super) fn do_paste(&mut self, ws: &mut WindowState) {
+        fn do_paste(&mut self, ws: &mut WindowState) {
             let text = match self.clipboard() {
                 Some(cb) => match cb.get_text() {
                     Ok(s) => s,
@@ -1240,7 +1240,7 @@ impl App {
         
         #[cfg(target_os = "linux")]
         /// X11 middle-click: paste the PRIMARY selection buffer.
-        pub(super) fn do_paste_primary(&mut self, ws: &mut WindowState) {
+        fn do_paste_primary(&mut self, ws: &mut WindowState) {
             let text = match self.clipboard() {
                 Some(cb) => match cb.get().clipboard(LinuxClipboardKind::Primary).text() {
                     Ok(s) => s,
@@ -1258,7 +1258,7 @@ impl App {
         
         #[cfg(target_os = "linux")]
         /// X11 select-to-copy: mirror the active selection into PRIMARY.
-        pub(super) fn copy_primary(&mut self, ws: &mut WindowState) {
+        fn copy_primary(&mut self, ws: &mut WindowState) {
             let has_sel = ws
                 .tabs
                 .active()
@@ -1279,7 +1279,7 @@ impl App {
         }
         
         /// Shared paste core: normalize newlines, honor bracketed paste.
-        pub(super) fn write_paste(&mut self, ws: &mut WindowState, text: String) {
+        fn write_paste(&mut self, ws: &mut WindowState, text: String) {
             if text.is_empty() {
                 return;
             }
