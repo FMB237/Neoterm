@@ -9,6 +9,7 @@ mod renderer;
 mod search;
 mod session;
 mod state;
+mod window;
 mod shell_integration;
 mod tab;
 mod tabs;
@@ -35,10 +36,6 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 // Platform-specific window attributes for transparency/blur
-#[cfg(target_os = "windows")]
-use winit::platform::windows::WindowAttributesExtWindows;
-#[cfg(target_os = "macos")]
-use winit::platform::macos::WindowAttributesExtMacOS;
 
 use config::NeotermConfig;
 use cli::{handle_session_cmd, handle_theme_cmd, resolve_cwd, Args, CliCmd};
@@ -52,39 +49,6 @@ use palette::{PaletteAction, PaletteState};
 use tab::{CellRect, PaneId, SplitDir};
 use tabs::Tabs;
 use state::{App, ContextMenuAction, ContextMenuState, CopymodeState, RenameState, SplitDrag, WindowState};
-
-/// Apply transparency and blur settings to window attributes.
-fn apply_window_effects(attrs: winit::window::WindowAttributes, cfg: &NeotermConfig) -> winit::window::WindowAttributes {
-    let mut attrs = attrs;
-    
-    // Apply transparency (0.0 = opaque, >0 = transparent)
-    if cfg.transparency > 0.0 {
-        attrs = attrs.with_transparent(true);
-    }
-    
-    // Apply blur effect based on platform and config
-    if cfg.blur != "none" {
-        #[cfg(target_os = "windows")]
-        {
-            if cfg.blur == "acrylic" || cfg.blur == "auto" {
-                // Windows 11 acrylic blur
-                attrs = attrs.with_blur(true);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if cfg.blur == "acrylic" || cfg.blur == "auto" {
-                // macOS vibrancy/blur
-                attrs = attrs.with_titlebar_transparent(true);
-                // Note: Full window vibrancy requires additional NSView setup
-            }
-        }
-    }
-    
-    attrs
-}
-
-
 
 impl App {
     fn new(cfg: NeotermConfig, proxy: EventLoopProxy<()>, cwd: PathBuf) -> Self {
@@ -2184,7 +2148,7 @@ impl App {
 
     /// Create a new window with its own renderer and tabs.
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<Arc<Window>> {
-        let attrs = apply_window_effects(
+        let attrs = window::apply_window_effects(
             Window::default_attributes()
                 .with_title("NeoTerm 0.3")
                 .with_inner_size(Renderer::window_logical_size()),
