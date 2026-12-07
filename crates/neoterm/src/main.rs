@@ -1,4 +1,5 @@
 mod config;
+mod clipboard_ops;
 mod cli;
 mod graphics;
 mod hud;
@@ -69,7 +70,7 @@ impl App {
 
     /// Lazily opened clipboard; failures (headless, no X11/Wayland
     /// connection) are logged once and never fatal.
-    fn clipboard(&mut self) -> Option<&mut Clipboard> {
+    pub(super) fn clipboard(&mut self) -> Option<&mut Clipboard> {
         if self.clipboard.is_none() {
             match Clipboard::new() {
                 Ok(cb) => self.clipboard = Some(cb),
@@ -181,7 +182,7 @@ impl App {
     // ========================================================================
     
     /// Show a short confirmation in the tab strip (copy / paste).
-    fn set_toast(&mut self, ws: &mut WindowState, text: String) {
+    pub(super) fn set_toast(&mut self, ws: &mut WindowState, text: String) {
         ws.toast = Some((text, Instant::now() + Duration::from_millis(1400)));
         ws.force_draw = true;
         ws.window.request_redraw();
@@ -1201,100 +1202,6 @@ impl App {
         ws.last_active = active;
         ws.last_blink_state = blink;
         ws.force_draw = false;
-    }
-    
-    // ---- Clipboard ----
-    
-    fn do_copy(&mut self, ws: &mut WindowState) {
-        let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
-            Some(s) => s,
-            None => return,
-        };
-        let chars = text.chars().count();
-        match self.clipboard() {
-            Some(cb) => {
-                if let Err(e) = cb.set_text(text) {
-                    log::error!("copy failed: {e}");
-                    return;
-                }
-                self.set_toast(ws, format!("copied \u{00b7} {chars} chars"));
-            }
-            None => log::error!("copy failed: no clipboard"),
-        }
-    }
-    
-    fn do_paste(&mut self, ws: &mut WindowState) {
-        let text = match self.clipboard() {
-            Some(cb) => match cb.get_text() {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("paste failed: {e}");
-                    return;
-                }
-            },
-            None => return,
-        };
-        let chars = text.chars().count();
-        self.write_paste(ws, text);
-        self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
-    }
-    
-    #[cfg(target_os = "linux")]
-    /// X11 middle-click: paste the PRIMARY selection buffer.
-    fn do_paste_primary(&mut self, ws: &mut WindowState) {
-        let text = match self.clipboard() {
-            Some(cb) => match cb.get().clipboard(LinuxClipboardKind::Primary).text() {
-                Ok(s) => s,
-                Err(e) => {
-                    log::error!("primary paste failed: {e}");
-                    return;
-                }
-            },
-            None => return,
-        };
-        let chars = text.chars().count();
-        self.write_paste(ws, text);
-        self.set_toast(ws, format!("pasted \u{00b7} {chars} chars"));
-    }
-    
-    #[cfg(target_os = "linux")]
-    /// X11 select-to-copy: mirror the active selection into PRIMARY.
-    fn copy_primary(&mut self, ws: &mut WindowState) {
-        let has_sel = ws
-            .tabs
-            .active()
-            .map(|t| t.has_selection())
-            .unwrap_or(false);
-        if !has_sel {
-            return;
-        }
-        let text = match ws.tabs.active().and_then(|t| t.copy_text()) {
-            Some(s) => s,
-            None => return,
-        };
-        if let Some(cb) = self.clipboard() {
-            if let Err(e) = cb.set().clipboard(LinuxClipboardKind::Primary).text(text) {
-                log::error!("primary copy failed: {e}");
-            }
-        }
-    }
-    
-    /// Shared paste core: normalize newlines, honor bracketed paste.
-    fn write_paste(&mut self, ws: &mut WindowState, text: String) {
-        if text.is_empty() {
-            return;
-        }
-        let Some(tab) = ws.tabs.active() else {
-            return;
-        };
-        let body = text.replace("\r\n", "\r").replace('\n', "\r");
-        if tab.bracketed_paste() {
-            tab.write(b"\x1b[200~");
-            tab.write(body.as_bytes());
-            tab.write(b"\x1b[201~");
-        } else {
-            tab.write(body.as_bytes());
-        }
     }
     
     // ---- Search ----
