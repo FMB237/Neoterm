@@ -2218,7 +2218,7 @@ impl App {
 
     /// Create a new window with the same config and working directory as an existing window.
     fn create_window_with_config(&mut self, event_loop: &ActiveEventLoop) -> Option<Arc<Window>> {
-        let attrs = apply_window_effects(
+        let attrs = window::apply_window_effects(
             Window::default_attributes()
                 .with_title("NeoTerm 0.3")
                 .with_inner_size(Renderer::window_logical_size()),
